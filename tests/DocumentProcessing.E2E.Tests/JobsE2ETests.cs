@@ -60,7 +60,7 @@ public class JobsE2ETests
         Assert.Null(completedJob.ErrorMessage);
     }
     
-    [Fact(Skip = "Known limitation: requeue:true without retry queue pattern causes infinite loop. See README.")]
+    [Fact]
     public async Task FullJobLifecycle_WithTriggerFailure_EventuallyReturnsFailed()
     {
         // Arrange
@@ -80,7 +80,7 @@ public class JobsE2ETests
         var failedJob = await WaitForJobStatusAsync(
             createdJob.Id,
             JobStatus.Failed,
-            TimeSpan.FromSeconds(15));
+            TimeSpan.FromSeconds(30));
 
         // Assert
         Assert.Equal(JobStatus.Failed, failedJob.Status);
@@ -129,4 +129,3 @@ public class JobsE2ETests
             $"Last observed status: {lastSeenJob?.Status.ToString() ?? "<none>"}");
     }
 }
-    
