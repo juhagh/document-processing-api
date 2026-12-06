@@ -12,4 +12,6 @@ public class RabbitMqOptions
     public int RequestedHeartbeat { get; set; } = 30;
     public string QueueName { get; set; } = string.Empty;
     public int MaxRetries { get; set; } = 3;
+    public string DeadLetterExchange { get; set; } = string.Empty;
+    public string DeadLetterRoutingKey { get; set; } = string.Empty;
 }
