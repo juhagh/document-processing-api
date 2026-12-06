@@ -1,8 +1,10 @@
 using System.Text.Json;
 using DocumentProcessing.Application.Interfaces;
 using DocumentProcessing.Application.Messaging;
+using DocumentProcessing.Domain.Entities;
 using DocumentProcessing.Domain.Enums;
 using DocumentProcessing.Infrastructure.Messaging;
+using DocumentProcessing.Worker.Messaging;
 using DocumentProcessing.Worker.Services;
 using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
@@ -35,8 +37,11 @@ public class DocumentJobConsumer : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await using var connection = await _connectionFactory.CreateConnectionAsync(stoppingToken);
-        await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
-
+        
+        var channelOptions = new CreateChannelOptions(publisherConfirmationsEnabled: true,
+            publisherConfirmationTrackingEnabled: true);
+        await using var channel = await connection.CreateChannelAsync(channelOptions, cancellationToken: stoppingToken);
+        
         var consumer = new AsyncEventingBasicConsumer(channel);
 
         consumer.ReceivedAsync += async (_, ea) =>
@@ -58,10 +63,7 @@ public class DocumentJobConsumer : BackgroundService
         BasicDeliverEventArgs ea,
         CancellationToken cancellationToken)
     {
-        var parsed = TryGetDeathCount(
-            ea.BasicProperties,
-            out var retryCount,
-            out var malformedXDeathHeader);
+        var xDeathResult = XDeathReader.GetRejectedCount(ea.BasicProperties.Headers, _options.QueueName);
         
         var body = ea.Body.ToArray();
         
@@ -74,25 +76,24 @@ public class DocumentJobConsumer : BackgroundService
         catch (JsonException ex)
         {
             _logger.LogWarning(ex, "Received malformed ProcessDocumentJobMessage JSON.");
-            await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
+            await DeadLetterAsync(channel, ea, "Malformed ProcessDocumentJobMessage JSON", cancellationToken);
+            
             return;
         }
 
         if (message is null)
         {
             _logger.LogWarning("Received invalid or empty ProcessDocumentJobMessage.");
-            await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
+            await DeadLetterAsync(channel, ea, "Message is null", cancellationToken);
             return;
         }
         
-        if (!parsed && malformedXDeathHeader)
+        if (xDeathResult.IsMalformed)
         {
-            // Treat as poison message.
-            // Do not requeue indefinitely.
-            _logger.LogWarning("Malformed x-death header detected. Nack message without requeue. JobId: {JobId}.",
+            _logger.LogWarning("Malformed x-death header detected. Dead-lettering. JobId: {JobId}.",
                 message.JobId);
             
-            await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
+            await DeadLetterAsync(channel, ea, "Malformed x-death header", cancellationToken);
             return;
         }
         
@@ -102,108 +103,101 @@ public class DocumentJobConsumer : BackgroundService
         
         var repo = scope.ServiceProvider.GetRequiredService<IUnitOfWork>();
         
+        DocumentJob? job = null;
+
         try
         {
-            var job = await repo.JobRepository.GetTrackedByIdAsync(message.JobId, cancellationToken);
+            job = await repo.JobRepository.GetTrackedByIdAsync(message.JobId, cancellationToken);
             if (job is null)
             {
                 _logger.LogWarning("Job {JobId} was not found.", message.JobId);
-                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
+                await DeadLetterAsync(channel, ea, "Job not found", cancellationToken);
                 return;
             }
 
             if (job.Status is JobStatus.Completed or JobStatus.Failed)
             {
-                _logger.LogInformation("DocumentJob {JobID} already in terminal state {JobStatus}, ignoring request", job.Id,  job.Status);
+                _logger.LogInformation("DocumentJob {JobID} already in terminal state {JobStatus}, ignoring request",
+                    job.Id, job.Status);
                 await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: cancellationToken);
                 return;
             }
-            
-            if (retryCount >= _options.MaxRetries)
+
+            if (job.Status == JobStatus.Queued)
             {
-                // Max retry attempts reached.
-                _logger.LogWarning("MaxRetries exceeded. Nack message without requeue. JobId: {JobId}.", message.JobId);
-                // Queued -> Processing -> Failed required since no intermediate commit exists.
-                // See known limitation: retry queue pattern not yet implemented.
                 job.MarkProcessing();
-                job.MarkFailed("MaxRetries exceeded.");
                 await repo.CommitAsync(cancellationToken);
-                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
-                return;
             }
-            
-            if (job.Status != JobStatus.Queued) 
+            else if (job.Status != JobStatus.Processing)
             {
                 _logger.LogWarning(
-                    "Job {JobId} was in status {Status}, expected Queued. Nack message without requeue.",
+                    "Job {JobId} was in unexpected job status: {Status}. Dead-lettering.",
                     job.Id,
                     job.Status);
-                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
+                await DeadLetterAsync(channel, ea, $"Unexpected job status {job.Status}", cancellationToken);
                 return;
             }
-            
-            job.MarkProcessing();
-            // Commit once RabbitMQ retry exchange/queue are implemented
 
             _logger.LogInformation("Started processing job {JobId}.", job.Id);
-            
+
             var result = _analysisService.Analyze(job.InputText);
-            
+
             job.MarkCompleted(result);
 
             await repo.CommitAsync(cancellationToken);
             await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: cancellationToken);
-            
+
             _logger.LogInformation("Completed processing job {JobId}.", job.Id);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogInformation("Shutdown requested; requeueing job {JobId}.", message.JobId);
+            await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: true, CancellationToken.None);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to process job {JobId}.", message.JobId);
-            await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: true, cancellationToken);
+            if (xDeathResult.Count < _options.MaxRetries)
+            {
+                _logger.LogWarning(ex,
+                    "Attempt {Attempt}/{MaxAttempts} for job {JobId} failed, retrying.",
+                    xDeathResult.Count + 1, _options.MaxRetries + 1, message.JobId);
+                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken);
+                
+                return;
+            }
+            
+            _logger.LogError(ex, "Retry attempts exhausted for job {JobId}. Marking job failed and dead-lettering.", message.JobId);
+
+            if (job is not null)
+            {
+                job.MarkFailed(ex.Message);
+                await repo.CommitAsync(cancellationToken);
+            }
+            
+            await DeadLetterAsync(channel, ea, "Retry attempts exhausted", cancellationToken);
         }
     }
-    
-    private static bool TryGetDeathCount(
-        IReadOnlyBasicProperties properties,
-        out long deathCount,
-        out bool malformedXDeathHeader)
+
+    private async Task DeadLetterAsync(IChannel channel, BasicDeliverEventArgs ea, string reason, CancellationToken cancellationToken)
     {
-        deathCount = 0;
-        malformedXDeathHeader = false;
+        var properties = new BasicProperties(ea.BasicProperties);
 
-        if (properties.Headers is not { } headers ||
-            !headers.TryGetValue("x-death", out var rawXDeath))
-        {
-            return true; // no retry history yet
-        }
-
-        if (rawXDeath is not IList<object> xDeathList ||
-            xDeathList.Count == 0 ||
-            xDeathList[0] is not IDictionary<string, object> firstEntry ||
-            !firstEntry.TryGetValue("count", out var rawCount))
-        {
-            // Something wrong with headers
-            malformedXDeathHeader = true;
-            return false; 
-        }
-
-        deathCount = rawCount switch
-        {
-            long value => value,
-            int value => value,
-            short value => value,
-            byte value => value,
-            _ => -1
-        };
-
-        if (deathCount < 0)
-        {
-            // Something wrong with headers
-            malformedXDeathHeader = true;
-            deathCount = 0;
-            return false;
-        }
-
-        return true;
+        properties.Headers = ea.BasicProperties.Headers is { } original
+            ? new Dictionary<string, object?>(original)
+            : new Dictionary<string, object?>();
+        
+        properties.Headers["x-dead-letter-reason"] = reason;
+        properties.Persistent = true;
+        
+        await channel.BasicPublishAsync(
+            exchange: _options.DeadLetterExchange,
+            routingKey: _options.DeadLetterRoutingKey,
+            mandatory: true,
+            basicProperties: properties,
+            body: ea.Body,
+            cancellationToken: cancellationToken
+        );
+        
+        await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: cancellationToken);
     }
 }
