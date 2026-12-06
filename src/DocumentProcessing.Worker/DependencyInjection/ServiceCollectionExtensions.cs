@@ -1,6 +1,5 @@
 using DocumentProcessing.Worker.Consumers;
 using DocumentProcessing.Worker.Services;
-using Microsoft.Extensions.DependencyInjection;
 
 namespace DocumentProcessing.Worker.DependencyInjection;
 

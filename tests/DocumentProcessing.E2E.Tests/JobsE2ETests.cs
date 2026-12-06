@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using DocumentProcessing.Api.Contracts;
 using DocumentProcessing.Domain.Enums;
+using Xunit.Sdk;
 
 namespace DocumentProcessing.E2E.Tests;
 
@@ -114,7 +115,7 @@ public class JobsE2ETests
 
             if (isTerminal && job.Status != expectedStatus)
             {
-                throw new Xunit.Sdk.XunitException(
+                throw new XunitException(
                     $"Job {jobId} reached terminal status {job.Status} " +
                     $"but expected {expectedStatus}. " +
                     $"ErrorMessage: {job.ErrorMessage ?? "<null>"}");
