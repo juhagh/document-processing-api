@@ -44,10 +44,7 @@ public class DocumentJobConsumer : BackgroundService
         
         var consumer = new AsyncEventingBasicConsumer(channel);
 
-        consumer.ReceivedAsync += async (_, ea) =>
-        {
-            await HandleMessageAsync(channel, ea, stoppingToken);
-        };
+        consumer.ReceivedAsync += (_, ea) => HandleMessageSafelyAsync(channel, ea, stoppingToken);
 
         await channel.BasicConsumeAsync(
             queue: _options.QueueName,
@@ -166,7 +163,9 @@ public class DocumentJobConsumer : BackgroundService
                 return;
             }
             
-            _logger.LogError(ex, "Retry attempts exhausted for job {JobId}. Marking job failed and dead-lettering.", message.JobId);
+            _logger.LogError(ex, 
+                "Retry attempts exhausted for job {JobId}. Marking job failed and dead-lettering.", 
+                message.JobId);
 
             if (job is not null)
             {
@@ -199,5 +198,46 @@ public class DocumentJobConsumer : BackgroundService
         );
         
         await channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: cancellationToken);
+    }
+
+    private async Task HandleMessageSafelyAsync(IChannel channel, BasicDeliverEventArgs ea,
+        CancellationToken stoppingToken)
+    {
+        try
+        {
+            await HandleMessageAsync(channel, ea, stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            _logger.LogInformation("Shutdown requested; requeuing delivery {DeliveryTag}.", ea.DeliveryTag);
+                
+            try
+            {
+                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: true, CancellationToken.None);
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, 
+                    "Failed to nack delivery {DeliveryTag}; broker will redeliver when the channel closes.", 
+                    ea.DeliveryTag);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogCritical(ex,
+                "Unhandled failure processing delivery {DeliveryTag} (redelivered: {Redelivered}); sending to retry queue.",
+                ea.DeliveryTag, ea.Redelivered);
+
+            try
+            {
+                await channel.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, CancellationToken.None);
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, 
+                    "Failed to nack delivery {DeliveryTag}; broker will redeliver when the channel closes.", 
+                    ea.DeliveryTag);
+            }
+        }
     }
 }
