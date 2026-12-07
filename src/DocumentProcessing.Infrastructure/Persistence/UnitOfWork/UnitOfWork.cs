@@ -1,5 +1,4 @@
 using DocumentProcessing.Application.Interfaces;
-using DocumentProcessing.Infrastructure.Repositories;
 
 namespace DocumentProcessing.Infrastructure.Persistence.UnitOfWork;
 

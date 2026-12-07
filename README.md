@@ -1,49 +1,25 @@
 # Document Processing API
-[![CI](https://github.com/juhagh/document-processing-api/actions/workflows/ci.yml/badge.svg)](https://github.com/juhagh/document-processing-api/actions/workflows/ci.yml)
+[![CI](https://github.com/juhagh/document-processing-api/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/juhagh/document-processing-api/actions/workflows/ci.yml)
 [![.NET](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet)](https://dotnet.microsoft.com)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org)
 [![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3-FF6600?logo=rabbitmq&logoColor=white)](https://www.rabbitmq.com)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-An event-driven ASP.NET Core backend that accepts document-analysis jobs through a Web API, stores job state in PostgreSQL, and processes jobs asynchronously using RabbitMQ and a background worker.
+An event-driven ASP.NET Core backend that accepts document-analysis jobs through a Web API, stores job state in PostgreSQL, and processes jobs asynchronously through RabbitMQ and a background worker, with delayed retries and a dead-letter queue for jobs that keep failing.
 
-## Overview
+## Highlights
 
-This portfolio project is built to demonstrate employable .NET backend skills beyond basic CRUD APIs, including:
+- **Transactional outbox:** the job and its message are saved in one database transaction, so a broker outage can't leave a job stranded.
+- **Idempotent consumer:** duplicate deliveries are detected from the job's state and acknowledged without reprocessing.
+- **Delayed retries via a TTL retry queue:** failed jobs wait 2 seconds and go back to the main queue. RabbitMQ's `x-death` header tracks the retry count.
+- **Dead-letter queue with publisher confirms:** messages that can't be processed are published to the DLQ with a reason header, and are acknowledged only after the broker confirms the copy.
+- **Explicit job lifecycle:** domain-enforced state transitions (`Pending → Queued → Processing → Completed | Failed`).
+- **Layered architecture:** API, Application, Domain, Infrastructure and Worker projects with clear boundaries.
+- **Tested at every level:** domain, worker unit, API integration and end-to-end tests, with GitHub Actions CI.
+- **Fully containerised:** one `docker compose up` starts PostgreSQL, RabbitMQ, the API and the worker.
 
-- asynchronous job processing
-- worker-based background execution
-- message-driven architecture
-- explicit job lifecycle management
-- outbox pattern
-- PostgreSQL persistence with EF Core
-- fully containerised application and infrastructure
-- layered architecture
-- automated testing
-- GitHub Actions CI 
-- idempotent consumer design
-
-In the current version, the API accepts **text input** rather than real file uploads. A client submits a document-processing job, the API stores the job and outbox message, and marks the job as queued. The publisher periodically polls the outbox for unpublished messages, processes them in batches, and publishes them to RabbitMQ. A worker then processes the job asynchronously. The client can then query job status and results later.
-
-## What This Project Demonstrates
-
-This project is designed to show practical backend skills that map to real systems:
-
-- ASP.NET Core Web API design
-- EF Core + PostgreSQL persistence
-- RabbitMQ message publishing and consumption
-- Background worker processing
-- explicit domain state transitions
-- polling-based async job tracking
-- outbox pattern
-- clean separation of concerns across layers
-- fully containerised local development with Docker Compose
-- integration, domain, and worker unit testing
-- GitHub Actions CI
-- dead-letter queue handling
-- consumer-side retry tracking
-- idempotent consumer
+In the current version, the API accepts **text input** rather than file uploads. A client submits a job, and the API saves the job and an outbox message in one transaction. A background publisher sends outbox messages to RabbitMQ, the worker processes the job asynchronously, and the client polls for status and results.
 
 ## Tech Stack
 
@@ -52,14 +28,14 @@ This project is designed to show practical backend skills that map to real syste
 - Worker Service
 - EF Core 10
 - PostgreSQL
-- RabbitMQ
+- RabbitMQ (RabbitMQ.Client 7)
 - Docker / Docker Compose
 - xUnit
 - GitHub Actions
 
 ## Related Repositories
 
-- [Document Processing UI](https://github.com/juhagh/document-processing-ui) — React frontend
+- [Document Processing UI](https://github.com/juhagh/document-processing-ui): React frontend
 
 ## Solution Structure
 
@@ -76,12 +52,15 @@ tests/
   DocumentProcessing.Domain.Tests
   DocumentProcessing.Worker.Tests
   DocumentProcessing.E2E.Tests
+
+rabbitmq/
+  definitions.json      # exchanges, queues and bindings, loaded on broker start
 ```
 
 ### Layer Responsibilities
 
 - **DocumentProcessing.Api**
-  HTTP endpoints, request/response contracts, JSON configuration, and API wiring.
+  HTTP endpoints, request/response contracts, the outbox publisher background service, and API wiring.
 
 - **DocumentProcessing.Application**
   Use cases, DTOs, service abstractions, repository abstractions, and messaging abstractions.
@@ -93,15 +72,15 @@ tests/
   EF Core persistence, repository implementations, RabbitMQ publisher, and infrastructure registration.
 
 - **DocumentProcessing.Worker**
-  Background consumer that reads RabbitMQ messages, loads jobs from the database, performs analysis, and updates job state.
+  RabbitMQ consumer that loads jobs, runs the analysis, updates job state, and decides between retrying and dead-lettering when processing fails.
 
 ## Job Lifecycle
 
 The core aggregate is `DocumentJob`.
 
-A job starts in `Pending`, is moved to `Queued` when the job and outbox message are persisted, then moves to `Processing` when the worker begins analysis. From `Processing`, the job can become either `Completed` or `Failed`.
+A job starts in `Pending` and moves to `Queued` when the job and its outbox message are saved. The worker moves it to `Processing` and commits that before analysis starts, so clients can see it, including while a failing job is being retried. From `Processing`, the job becomes either `Completed` or `Failed`.
 
-There is also a dispatch-failure path from `Queued` to `Failed`. This is used when the outbox publisher cannot publish the job message to RabbitMQ after the maximum retry count is exceeded. In that case, the job failed before worker processing began.
+There is also a dispatch-failure path from `Queued` to `Failed`. The outbox publisher uses it when it can't publish the job message to RabbitMQ within its retry limit, so the job fails before the worker ever sees it.
 
 Transition rules:
 
@@ -111,7 +90,7 @@ Transition rules:
 - `Processing` -> `Failed`
 - `Queued` -> `Failed` for outbox dispatch failure
 
-For v1, `Completed` and `Failed` are treated as terminal states.
+`Completed` and `Failed` are terminal states.
 
 ## API Endpoints
 
@@ -131,7 +110,7 @@ Returns the current status and any available analysis results.
 
 `GET /api/jobs`
 
-Returns jobs ordered by SubmittedAtUtc descending.
+Returns jobs ordered by `SubmittedAtUtc`, newest first.
 
 ### Example Request
 
@@ -183,16 +162,16 @@ Returns jobs ordered by SubmittedAtUtc descending.
 
 ### Processing Flow
 
-1. Client submits a document job to `POST /api/jobs`, job initial state is `Pending`
-2. Application marks the job as `Queued`
-3. Application persists the job and the outbox message atomically in a single transaction.
-4. Background outbox publisher periodically polls for unpublished outbox messages, publishes them to RabbitMQ, and marks them as published.
-5. Worker consumes the message from RabbitMQ.
-6. Worker loads the job from PostgreSQL
-7. Worker marks the job as `Processing`. In the current version, this intermediate state may not be visible to the client during fast processing or retry scenarios.
-8. Worker performs simple text analysis
-9. Worker marks the job as `Completed` or `Failed`
-10. Client retrieves job status using `GET /api/jobs/{id}` or `GET /api/jobs`
+1. The client submits a job to `POST /api/jobs`. The job starts in `Pending`.
+2. The application marks the job as `Queued`.
+3. The application saves the job and its outbox message in a single transaction.
+4. The outbox publisher polls for unpublished messages, publishes them to RabbitMQ, and marks them as published.
+5. The worker consumes the message and loads the job from PostgreSQL.
+6. The worker marks the job as `Processing` and commits that before starting the analysis.
+7. The worker runs the text analysis.
+8. On success, the worker marks the job as `Completed`, commits, and acknowledges the message.
+9. On failure, the message goes through the retry queue. After the final retry fails, the job is marked as `Failed` and the message is dead-lettered (see [Retries and Dead-Lettering](#retries-and-dead-lettering)).
+10. The client retrieves job status with `GET /api/jobs/{id}` or `GET /api/jobs`.
 
 ### Analysis Output
 
@@ -208,6 +187,7 @@ Returns jobs ordered by SubmittedAtUtc descending.
 - Line counting ignores trailing newline characters.
 - `keywordHits` is currently a placeholder implementation.
 - `category` is currently a simple default value.
+- An input of exactly `TRIGGER_FAILURE` makes the analysis throw. The E2E tests use it to exercise the retry and dead-letter path.
 
 ## Running Locally
 
@@ -218,16 +198,18 @@ Returns jobs ordered by SubmittedAtUtc descending.
 ### Start the full stack
 
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
 
 This starts all services:
 - PostgreSQL
-- RabbitMQ
+- RabbitMQ (with exchanges, queues and bindings loaded from `rabbitmq/definitions.json`)
 - API (available at `http://localhost:8080`)
 - Worker
 
 Database migrations are applied automatically on API startup.
+
+> RabbitMQ queue arguments (dead-letter exchange, TTL) can't be changed on an existing queue. After editing `rabbitmq/definitions.json`, recreate the broker's data with `docker compose down -v && docker compose up -d --build`.
 
 ### Submit a job
 
@@ -245,7 +227,17 @@ curl http://localhost:8080/api/jobs/{id}
 
 ### RabbitMQ Management UI
 
-Available at `http://localhost:15672` using the credentials configured in `docker-compose.yml`.
+Available at `http://localhost:15672` using the credentials configured in `compose.yaml`.
+
+### Inspect the dead-letter queue
+
+```bash
+curl -s -u document_user:document_password \
+  -H "content-type: application/json" -X POST \
+  -d '{"count":10,"ackmode":"ack_requeue_true","encoding":"auto"}' \
+  http://localhost:15672/api/queues/document_processing/document-processing.jobs.dlq/get \
+  | jq '.[] | {reason: .properties.headers["x-dead-letter-reason"], payload}'
+```
 
 ### API Documentation
 
@@ -293,19 +285,21 @@ dotnet run --project src/DocumentProcessing.Worker
 - get job by id returns 404 when missing
 - list jobs returns jobs ordered by submission time
 
-> API integration tests require a running PostgreSQL instance.  
-> Start infrastructure with `docker compose up -d postgres rabbitmq` before running the full test suite locally.  
+> API integration tests require a running PostgreSQL instance.
+> Start infrastructure with `docker compose up -d postgres rabbitmq` before running the full test suite locally.
 > Domain and worker unit tests run without any infrastructure.
 
 ### Worker unit tests
-- document analysis returns expected counts for single-line input
-- document analysis returns expected counts for multiline input
-- trailing newline does not create an extra counted line
-- long input truncates summary correctly
+- document analysis: single-line, multiline, trailing newline, Windows line endings, summary truncation and the fault-injection trigger
+- `x-death` header parsing (`XDeathReader`):
+  - finds the rejected count for the main queue even when a retry-queue entry comes first
+  - ignores entries for other queues and other reasons
+  - treats missing or null headers as "no retries yet"
+  - rejects malformed headers (wrong types, negative counts, missing fields) so they can't cause unlimited retries
 
 ### E2E tests
 - full job lifecycle from submission to completion
-- full job lifecycle from submission to failure *(skipped — see Known Limitation: Consumer Retry Queue Pattern)*
+- full job lifecycle from submission to failure, through the retry queue, with the job ending in `Failed`
 
 > E2E tests require the full stack to be running via `docker compose up`.
 
@@ -321,7 +315,7 @@ dotnet test --filter "Category=E2E"
 
 ## Continuous Integration
 
-GitHub Actions CI is configured for this repository and runs on every push.
+GitHub Actions runs on every push to `main` and on every pull request targeting `main`.
 
 The workflow:
 - restores dependencies
@@ -330,126 +324,108 @@ The workflow:
 - applies EF Core migrations
 - runs unit and integration tests
 
-E2E tests are excluded from CI and are intended to be run against a locally running stack.
+E2E tests are excluded from CI and are run against a local stack.
 
-## Important Design Notes
+## Design Notes
 
 ### Outbox Pattern
 
-Without the outbox pattern, a failure between saving the job and publishing the message could leave a job stranded in Queued state indefinitely.
+Without an outbox, a failure between saving the job and publishing the message could leave a job stuck in `Queued` indefinitely.
 
-With outbox pattern implemented with unit of work, the job is persisted in the database along with a message in the outbox in one atomic transaction.
-The Outbox Publisher then periodically polls the outbox for unpublished messages and processes them in batches.
+With the outbox and a unit of work, the job and its outbox message are saved in one transaction. The outbox publisher then polls for unpublished messages and publishes them in batches.
 
-A partial index on outbox_messages covering only unpublished messages ensures the publisher query stays fast as the table grows.
+A partial index on `outbox_messages` covering only unpublished messages keeps the publisher query fast as the table grows.
 
+### Message Delivery Semantics
 
-### Message delivery semantics
+The outbox gives **at-least-once** delivery between the API and the worker. Because the same message can arrive more than once, the worker is an **idempotent consumer**: it loads the current job state before doing any work, and acknowledges messages for jobs that are already `Completed` or `Failed` without processing them again.
 
-This project uses the **outbox pattern** to provide at-least-once message delivery between the API and worker process. When a document job is created, the job state change and the corresponding outbox message are persisted in the same database transaction. A separate publisher then reads unpublished outbox messages and publishes them to RabbitMQ.
+The project deliberately doesn't attempt exactly-once delivery. That would need distributed coordination that's out of scope here.
 
-Because at-least-once delivery can result in the same message being delivered more than once, the worker is designed as an **idempotent consumer**. Before processing a message, the worker loads the current job state and only performs work when the job is in a valid processable state. Messages in Completed or Failed states are acknowledged without reprocessing the job.
+### Retries and Dead-Lettering
 
-This project intentionally does **not** attempt to provide at-most-once or exactly-once delivery. Implementing them would require additional distributed coordination that is outside the scope of this portfolio project.
+Failed jobs are retried after a delay rather than immediately, and messages that can't or shouldn't be processed end up in a dead-letter queue with a reason attached. All exchanges, queues and bindings are declared in `rabbitmq/definitions.json`.
 
-### Dead-Letter Queue
-
-A Dead Letter Exchange (DLX) and Dead Letter Queue (DLQ) are implemented for handling messages that cannot be processed safely.
-
-The main queue, `document-processing.jobs`, is configured with a dead-letter exchange:
-
-- DLX: `document-processing.dlx`
-- DLQ: `document-processing.jobs.dlq`
-- Dead-letter routing key: `document-processing-key`
-
-When the worker determines that a message should not be retried, it negatively acknowledges the message with `requeue: false`. RabbitMQ then dead-letters the message to `document-processing.dlx`, which routes it to `document-processing.jobs.dlq` using the configured binding.
-The DLX, DLQ, and bindings are declared in `rabbitmq/definitions.json`.
-
-#### Messages are dead-lettered for cases such as:
-
-- Invalid or empty `ProcessDocumentJobMessage`
-- Malformed `x-death` header
-- Non-existent `DocumentJob`
-- `DocumentJob` is in a state that cannot be safely processed or acknowledged as a duplicate
+| Component | Type | Purpose |
+|---|---|---|
+| `document-processing.jobs` | queue | Main work queue. Its dead-letter exchange is the retry exchange. |
+| `document-processing.retry` | direct exchange | Receives messages the worker rejects for retry. |
+| `document-processing.jobs.retry` | queue | Holds each message for 2 s (`x-message-ttl`), then sends it back to `jobs` through the default exchange. |
+| `document-processing.dlx` | direct exchange | Receives messages the worker publishes to the DLQ. |
+| `document-processing.jobs.dlq` | queue | Messages kept for inspection, each with an `x-dead-letter-reason` header. |
 
 ```text
-Producer / API
+API / outbox publisher
     │
-    │ publish job message
     ▼
-document-processing.jobs
+document-processing.jobs ◄──────────────────────────────┐
+    │                                                   │ TTL expires (2 s)
+    ▼                                                   │ via default exchange
+DocumentJobConsumer                                     │
+    │                                                   │
+    ├── success ──► commit Completed, ack               │
+    │                                                   │
+    ├── processing failed, retries left                 │
+    │     └── nack (requeue: false)                     │
+    │           └──► document-processing.retry ──► document-processing.jobs.retry
     │
-    │ consumed by Worker
-    ▼
-DocumentJobConsumer
+    ├── processing failed, no retries left
+    │     └── commit Failed ──► publish to DLX (with confirm) ──► ack
     │
-    ├── success
-    │   └── message is acknowledged and removed from queue
-    │       BasicAckAsync
-    │
-    ├── transient failure
-    │   └── message is negatively acknowledged and requeued
-    │       BasicNackAsync(requeue: true)
-    │
-    └── non-retryable failure / retry limit exceeded
-        │
-        │ message is negatively acknowledged without requeue
-        │ BasicNackAsync(requeue: false)
-        │
-        │ RabbitMQ dead-letters the message using:
-        │   exchange:    document-processing.dlx
-        │   routing key: document-processing-key
-        ▼
-document-processing.dlx
-    │
-    │ direct exchange binding:
-    │   routing key: document-processing-key
-    ▼
-document-processing.jobs.dlq
+    └── poison message (malformed, job not found, unexpected status)
+          └── publish to DLX (with confirm) ──► ack
+                                   │
+                                   ▼
+                     document-processing.dlx
+                                   │  routing key: document-processing-key
+                                   ▼
+                     document-processing.jobs.dlq
 ```
 
-### Known Limitation: Consumer Retry Queue Pattern
+**How the retry count works.** Each time the worker rejects a message, RabbitMQ adds 1 to the count in the message's `x-death` header. The header has one entry per queue/reason pair, and after a pass through the retry queue the *first* entry belongs to the retry queue (`expired`), not the main queue. `XDeathReader` therefore looks for the `document-processing.jobs`/`rejected` entry specifically instead of reading the first entry. If the header is malformed, the message is dead-lettered rather than retried, so a corrupted header can't cause unlimited retries.
 
-Currently, transient processing failures are handled with `BasicNackAsync(requeue: true)`, which returns the message immediately to the main queue.
-This is simple, but it has two drawbacks:
+**When the retry decision is made.** The worker decides after a failure, not before an attempt: if the count is below `RabbitMq:MaxRetries`, it retries, and otherwise it fails the job. With the default of 3, a job gets 4 attempts in total over about 6 seconds before it's marked `Failed` with the last exception message.
 
-- a repeatedly failing message may be retried immediately and consume worker capacity
-- because the message is requeued rather than dead-lettered, RabbitMQ’s x-death header is not incremented for those retry attempts.
+**Why the worker publishes to the DLQ itself.** The main queue's dead-letter exchange is used for retries, so a plain `nack` always means "retry". When a message needs to go to the DLQ, the worker publishes a copy to `document-processing.dlx` with `mandatory: true` and publisher confirms enabled, and acknowledges the original only after the broker confirms the copy. If the copy can't be routed or is refused, the publish throws and the original isn't lost.
 
-The worker already contains early support for reading RabbitMQ’s x-death header, but the current retry behaviour does not yet make full use of it because failed messages are requeued directly.
+**Dead-letter reasons** (`x-dead-letter-reason` header):
+- `Malformed ProcessDocumentJobMessage JSON`
+- `Message is null`
+- `Malformed x-death header`
+- `Job not found`
+- `Unexpected job status {status}`
+- `Retry attempts exhausted`
 
-A more robust solution would use a dedicated retry exchange and retry queue with a TTL. Failed messages would be dead-lettered into the retry queue, wait for the TTL to expire, and then be routed back to the main queue. This would provide delayed retries and better broker-level retry tracking.
-This is planned as a future improvement.
+**Safety net.** Any exception that escapes message handling (for example a failed DLQ publish or a database error while marking the job `Failed`) is caught at the top of the consumer, logged at `Critical`, and the message is sent to the retry queue instead of being left unacknowledged. On shutdown, in-flight messages are requeued without using up a retry.
 
-### Auto-migration on startup
+### Auto-migration on Startup
 
-The API automatically applies pending EF Core migrations on startup. This ensures the database schema is always up to date when running via Docker Compose without any manual steps.
+The API applies pending EF Core migrations on startup, so the schema is always up to date when running through Docker Compose without manual steps.
 
-## Current Limitations
+## Known Limitations
 
-This version intentionally keeps scope tight:
-- text input only
-- no real file upload yet
-- no retry endpoint yet
-- no authentication/authorization yet
-- no pagination/filtering for job listing yet
-- no advanced text analytics yet
+This version deliberately keeps scope tight:
+- text input only; no file upload yet
+- no authentication or authorisation yet
+- no pagination or filtering for job listing yet
+- no endpoint to retry a `Failed` job
+- retries use a fixed 2-second delay, not exponential backoff
+- if the DLQ publish itself fails after a job has been marked `Failed`, the job state is still correct but the DLQ copy of the message is lost
+- E2E tests run locally, not in CI
 
 ## Future Improvements
 
-Possible next steps:
-- JWT authentication / authorization
-- retry support for failed jobs
+- JWT authentication and authorisation
+- endpoint to retry `Failed` jobs
+- exponential backoff (for example, several retry queues with increasing TTLs)
+- E2E tests in CI against a Compose-based stack
 - real file upload
 - richer keyword analysis and categorisation
 - pagination and filtering for job queries
-- React frontend for job submission and status tracking
-- dedicated retry exchange and queue with a TTL
-- dead-lettering messages that exceed the maximum retry count
 
 ## Why This Project Exists
 
-I'm transitioning into .NET backend development from a senior integration / telecom engineering background. This project is intended to demonstrate backend skills that map to real production systems: asynchronous workflows, messaging, persistence, background processing, lifecycle management, and operational thinking.
+I'm moving into .NET backend development from a senior integration and telecom engineering background. I built this project to work through the problems I used to see from the operations side of production systems: messages that get lost or delivered twice, failures that retry forever, and jobs stuck in an unknown state. It covers asynchronous workflows, messaging, persistence, background processing, lifecycle management and failure handling.
 
 ## License
 

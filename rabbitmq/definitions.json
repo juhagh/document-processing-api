@@ -50,8 +50,8 @@
       "durable": true,
       "auto_delete": false,
       "arguments": {
-        "x-dead-letter-exchange": "document-processing.dlx",
-        "x-dead-letter-routing-key": "document-processing-key"
+        "x-dead-letter-exchange": "document-processing.retry",
+        "x-dead-letter-routing-key": "document-processing.jobs"
       }
     },
     {
@@ -60,17 +60,39 @@
       "durable": true,
       "auto_delete": false,
       "arguments": {}
+    },
+    {
+      "name": "document-processing.jobs.retry",
+      "vhost": "document_processing",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-message-ttl": 2000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "document-processing.jobs"
+      }
     }
   ],
-  "exchanges": [    {
-    "name": "document-processing.dlx",
-    "vhost": "document_processing",
-    "type": "direct",
-    "durable": true,
-    "auto_delete": false,
-    "internal": false,
-    "arguments": {}
-  }],
+  "exchanges": [
+    {
+      "name": "document-processing.dlx",
+      "vhost": "document_processing",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "document-processing.retry",
+      "vhost": "document_processing",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
   "bindings": [
     {
       "source": "document-processing.dlx",
@@ -78,6 +100,14 @@
       "destination": "document-processing.jobs.dlq",
       "destination_type": "queue",
       "routing_key": "document-processing-key",
+      "arguments": {}
+    },
+    {
+      "source": "document-processing.retry",
+      "vhost": "document_processing",
+      "destination": "document-processing.jobs.retry",
+      "destination_type": "queue",
+      "routing_key": "document-processing.jobs",
       "arguments": {}
     }
   ]

@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using DocumentProcessing.Api.Contracts;
 using DocumentProcessing.Domain.Enums;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Xunit.Sdk;
 
 namespace DocumentProcessing.Api.Tests;
 
@@ -142,7 +143,7 @@ public class JobsControllerTests : IClassFixture<WebApplicationFactory<Program>>
 
             if (isTerminal && job.Status != expectedStatus)
             {
-                throw new Xunit.Sdk.XunitException(
+                throw new XunitException(
                     $"Job {jobId} reached terminal status {job.Status} " +
                     $"but expected {expectedStatus}. " +
                     $"ErrorMessage: {job.ErrorMessage ?? "<null>"}");
