@@ -21,6 +21,12 @@ An event-driven ASP.NET Core backend that accepts document-analysis jobs through
 
 In the current version, the API accepts **text input** rather than file uploads. A client submits a job, and the API saves the job and an outbox message in one transaction. A background publisher sends outbox messages to RabbitMQ, the worker processes the job asynchronously, and the client polls for status and results.
 
+## Architecture
+
+![Happy path: job submitted, published through the outbox, processed and acknowledged](docs/happy-path.png)
+
+The API and the worker run as separate processes and communicate only through RabbitMQ and PostgreSQL. The failure path (retries and dead-lettering) is shown under [Retries and Dead-Lettering](#retries-and-dead-lettering).
+
 ## Tech Stack
 
 - .NET 10
@@ -161,6 +167,8 @@ Returns jobs ordered by `SubmittedAtUtc`, newest first.
 ```
 
 ### Processing Flow
+
+A simplified version of the [architecture diagram](#architecture), which shows every step.
 
 1. The client submits a job to `POST /api/jobs`. The job starts in `Pending`.
 2. The application marks the job as `Queued`.
@@ -354,33 +362,11 @@ Failed jobs are retried after a delay rather than immediately, and messages that
 | `document-processing.dlx` | direct exchange | Receives messages the worker publishes to the DLQ. |
 | `document-processing.jobs.dlq` | queue | Messages kept for inspection, each with an `x-dead-letter-reason` header. |
 
-```text
-API / outbox publisher
-    │
-    ▼
-document-processing.jobs ◄──────────────────────────────┐
-    │                                                   │ TTL expires (2 s)
-    ▼                                                   │ via default exchange
-DocumentJobConsumer                                     │
-    │                                                   │
-    ├── success ──► commit Completed, ack               │
-    │                                                   │
-    ├── processing failed, retries left                 │
-    │     └── nack (requeue: false)                     │
-    │           └──► document-processing.retry ──► document-processing.jobs.retry
-    │
-    ├── processing failed, no retries left
-    │     └── commit Failed ──► publish to DLX (with confirm) ──► ack
-    │
-    └── poison message (malformed, job not found, unexpected status)
-          └── publish to DLX (with confirm) ──► ack
-                                   │
-                                   ▼
-                     document-processing.dlx
-                                   │  routing key: document-processing-key
-                                   ▼
-                     document-processing.jobs.dlq
-```
+**Failure path:** retries through the TTL queue (R1–R3), then the job is marked `Failed` and dead-lettered (D1–D3).
+
+![Failure path](docs/failure-path.png)
+
+Diagram source: [docs/job-flow.excalidraw](docs/job-flow.excalidraw)
 
 **How the retry count works.** Each time the worker rejects a message, RabbitMQ adds 1 to the count in the message's `x-death` header. The header has one entry per queue/reason pair, and after a pass through the retry queue the *first* entry belongs to the retry queue (`expired`), not the main queue. `XDeathReader` therefore looks for the `document-processing.jobs`/`rejected` entry specifically instead of reading the first entry. If the header is malformed, the message is dead-lettered rather than retried, so a corrupted header can't cause unlimited retries.
 
@@ -422,6 +408,7 @@ This version deliberately keeps scope tight:
 - real file upload
 - richer keyword analysis and categorisation
 - pagination and filtering for job queries
+- publisher confirms, mandatory routing and persistent messages in the outbox publisher
 
 ## Why This Project Exists
 
